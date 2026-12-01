@@ -4,6 +4,7 @@ No function here reads the clock: time always arrives as a parameter.
 """
 import json
 import math
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -138,3 +139,43 @@ def bucket_tokens(events, now, num_rows, total_minutes, unit):
             continue
         sums[i] += n
     return [s / unit for s in sums]
+
+
+_DURATION_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?)",
+    re.IGNORECASE,
+)
+_COLON_HM_RE = re.compile(r"^(\d{1,3}):([0-5]\d)$")
+
+
+def parse_duration_input(text):
+    """Parse human duration like '5d 12h', '3h 20m', '45m', or '3:20' into timedelta, or None."""
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    if not s:
+        return None
+    m_colon = _COLON_HM_RE.match(s)
+    if m_colon:
+        td = timedelta(hours=int(m_colon.group(1)), minutes=int(m_colon.group(2)))
+        return td if td > timedelta(0) else None
+    pos = 0
+    total_seconds = 0.0
+    matched = False
+    for m in _DURATION_TOKEN_RE.finditer(s):
+        if s[pos:m.start()].strip():
+            return None
+        pos = m.end()
+        matched = True
+        val = float(m.group(1))
+        unit = m.group(2)[0].lower()
+        if unit == "d":
+            total_seconds += val * 86400.0
+        elif unit == "h":
+            total_seconds += val * 3600.0
+        elif unit == "m":
+            total_seconds += val * 60.0
+    if not matched or s[pos:].strip():
+        return None
+    td = timedelta(seconds=round(total_seconds))
+    return td if td > timedelta(0) else None

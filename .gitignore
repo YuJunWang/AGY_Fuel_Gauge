@@ -8,6 +8,7 @@ usage_history.json
 widget_state.json
 claude_refresh.log
 .credentials_cache.json
+agy_calibration.json
 *.log
 
 # Scratch and Temporary files

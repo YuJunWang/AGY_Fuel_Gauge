@@ -220,7 +220,7 @@ class _FuelGaugeBase(tk.Canvas):
             self.itemconfig(self.tip_dot, state="hidden")
 
         # Display exact percentage (e.g. 0%, never misleading '--%')
-        self.itemconfig(self.pct_text, text=f"{int(val)}%", fill=core)
+        self.itemconfig(self.pct_text, text=f"{int(round(val))}%", fill=core)
         self.itemconfig(self.time_text, text=format_countdown(val, reset, now_utc))
 
     def set_title(self, text):
@@ -669,49 +669,32 @@ def _apply_bars(snapshot, gauges, now_utc):
 
 
 class AgyPanel(tk.Frame):
-    """AGY column: 5H/WK toggle, GEM/EXT vertical bars, ARG bar, GEM/EXT burn chart."""
+    """AGY column: today's tokens, 5H/WK vertical bars, base/heavy burn chart."""
 
     def __init__(self, parent, width, height):
         super().__init__(parent, bg=BG_COLOR, highlightthickness=0, width=width, height=height)
 
-        # Toggle
-        self.toggle_container = tk.Frame(self, bg=BG_COLOR, bd=0)
-        self.toggle_container.pack(pady=S(8))
+        # Top row: identical height and typography to ClaudePanel
+        probe = tk.Label(self, text="5H", font=("Segoe UI", 7, "bold"))
+        row_h = max(S(16), probe.winfo_reqheight())
+        probe.destroy()
+        self.top_row = tk.Frame(self, bg=BG_COLOR, bd=0, height=row_h)
+        self.top_row.pack(fill=tk.X, pady=S(8))
+        self.top_row.pack_propagate(False)
+        self.tokens_lbl = tk.Label(self.top_row, text=format_tokens(0), font=(DIGITAL_FONT, 7), bg=BG_COLOR, fg=TEXT_MUTED)
+        self.tokens_lbl.pack(expand=True)
 
-        self.lbl_5h = tk.Label(self.toggle_container, text="5H", font=("Segoe UI", 7, "bold"), bg=BG_COLOR, fg=TEXT_FG, cursor="hand2")
-        self.lbl_5h.pack(side=tk.LEFT, padx=S(4))
-        self.lbl_5h.bind("<Button-1>", lambda e: self.set_view(False))
-
-        self.toggle_switch = SlidingToggle(self.toggle_container, command=self.set_view)
-        self.toggle_switch.pack(side=tk.LEFT)
-
-        self.lbl_wk = tk.Label(self.toggle_container, text="WK", font=("Segoe UI", 7, "bold"), bg=BG_COLOR, fg=TEXT_MUTED, cursor="hand2")
-        self.lbl_wk.pack(side=tk.LEFT, padx=S(4))
-        self.lbl_wk.bind("<Button-1>", lambda e: self.set_view(True))
-
-        self.show_weekly = False
-
-        # Vertical Fuel Bars
-        self.bars_frame = tk.Frame(self, bg=BG_COLOR)
-        self.bars_frame.pack(fill=tk.X, pady=S(4))
-
+        # Vertical Fuel Bars (5H and WK side by side for shared Gemini pool)
         gauge_w, gauge_h = S(44), S(150)
-        self.view_5h_frame = tk.Frame(self.bars_frame, bg=BG_COLOR, height=gauge_h)
-        self.view_5h_frame.pack(fill=tk.X)
-        self.view_5h_frame.pack_propagate(False)
-        self.gemini_5h_gauge = VerticalFuelGauge(self.view_5h_frame, width=gauge_w, height=gauge_h, title="HYD", theme_id="gem", text_side="left")
-        self.gemini_5h_gauge.place(x=S(9), y=0)
-        self.ext_5h_gauge = VerticalFuelGauge(self.view_5h_frame, width=gauge_w, height=gauge_h, title="ARG", theme_id="ext", text_side="right")
-        self.ext_5h_gauge.place(x=S(57), y=0)
+        self.bars_frame = tk.Frame(self, bg=BG_COLOR, height=gauge_h)
+        self.bars_frame.pack(fill=tk.X, pady=S(4))
+        self.bars_frame.pack_propagate(False)
+        self.gauge_5h = VerticalFuelGauge(self.bars_frame, width=gauge_w, height=gauge_h, title="5H", theme_id="gem", text_side="left")
+        self.gauge_5h.place(x=S(9), y=0)
+        self.gauge_wk = VerticalFuelGauge(self.bars_frame, width=gauge_w, height=gauge_h, title="WK", theme_id="arg", text_side="right")
+        self.gauge_wk.place(x=S(57), y=0)
 
-        self.view_wk_frame = tk.Frame(self.bars_frame, bg=BG_COLOR, height=gauge_h)
-        self.view_wk_frame.pack_propagate(False)
-        self.gemini_wk_gauge = VerticalFuelGauge(self.view_wk_frame, width=gauge_w, height=gauge_h, title="HYD", theme_id="gem", text_side="left")
-        self.gemini_wk_gauge.place(x=S(9), y=0)
-        self.ext_wk_gauge = VerticalFuelGauge(self.view_wk_frame, width=gauge_w, height=gauge_h, title="ARG", theme_id="ext", text_side="right")
-        self.ext_wk_gauge.place(x=S(57), y=0)
-
-        # Vertical History Chart
+        # Vertical History Chart: left = base (Hydrogen/Flash), right = heavy (Carbon/Neon/xhigh/Orchestrator)
         self.chart_frame = tk.Frame(self, bg=SURFACE_COLOR, bd=0, highlightthickness=0)
         self.chart_frame.pack(fill=tk.BOTH, expand=True, pady=(S(4), S(8)), padx=S(6))
 
@@ -724,30 +707,14 @@ class AgyPanel(tk.Frame):
             left_hover=pct_hover, right_hover=pct_hover, left_rate=pct_rate, right_rate=pct_rate)
         self.chart.pack(fill=tk.BOTH, expand=True)
 
-        self.gauges = {"gem_5h": self.gemini_5h_gauge, "ext_5h": self.ext_5h_gauge,
-                       "gem_wk": self.gemini_wk_gauge, "ext_wk": self.ext_wk_gauge}
-
-    def set_view(self, show_weekly):
-        if getattr(self, 'show_weekly', None) == show_weekly: return
-        self.show_weekly = show_weekly
-        self.toggle_switch.set_state(show_weekly)
-
-        if self.show_weekly:
-            self.lbl_5h.config(fg=TEXT_MUTED)
-            self.lbl_wk.config(fg=TEXT_FG)
-            self.view_5h_frame.pack_forget()
-            self.view_wk_frame.pack(fill=tk.X)
-        else:
-            self.lbl_wk.config(fg=TEXT_MUTED)
-            self.lbl_5h.config(fg=TEXT_FG)
-            self.view_wk_frame.pack_forget()
-            self.view_5h_frame.pack(fill=tk.X)
+        self.gauges = {"gem_5h": self.gauge_5h, "gem_wk": self.gauge_wk}
 
     def render_chart(self, history, now, extra=None):
-        if extra and ("hyd_events" in extra or "arg_events" in extra):
-            from providers.agy import ARG_5H_BUDGET, HYD_5H_BUDGET
-            left = bucket_tokens(extra.get("hyd_events", []), now, 100, 300.0, HYD_5H_BUDGET / 100.0)
-            right = bucket_tokens(extra.get("arg_events", []), now, 100, 300.0, ARG_5H_BUDGET / 100.0)
+        if extra and ("base_events" in extra or "heavy_events" in extra):
+            from providers.agy import GEM_5H_BUDGET
+            unit = GEM_5H_BUDGET / 100.0
+            left = bucket_tokens(extra.get("base_events", []), now, 100, 300.0, unit)
+            right = bucket_tokens(extra.get("heavy_events", []), now, 100, 300.0, unit)
             self.chart.render(left, right)
             return
         if count_records(history or [], ("gemini_5h", "external_5h")) < 2:
@@ -757,14 +724,10 @@ class AgyPanel(tk.Frame):
                           bucket_drops(history, "external_5h", now, 100, 300.0))
 
     def apply(self, snapshot, history, now):
-        if snapshot.get("status") == "ok":
-            bars = snapshot.get("bars", {})
-            for bar_id, gauge in self.gauges.items():
-                lbl = (bars.get(bar_id) or {}).get("label")
-                if lbl:
-                    gauge.set_title(lbl)
         _apply_bars(snapshot, self.gauges, datetime.now(timezone.utc))
-        self.render_chart(history, now, snapshot.get("extra"))
+        extra = snapshot.get("extra", {})
+        self.tokens_lbl.config(text=format_tokens(extra.get("today_tokens", 0)))
+        self.render_chart(history, now, extra)
 
 
 class ClaudePanel(tk.Frame):
@@ -944,7 +907,8 @@ class UsageWidget:
         self.build_ui()
         self.set_mode(self.mode)
         self.setup_tray()
-        
+
+        self._cal_win = None
         self.is_fetching = False
         self._fetch_lock = threading.Lock()
         self.update_thread = threading.Thread(target=self.auto_update_loop, daemon=True)
@@ -1060,11 +1024,108 @@ class UsageWidget:
         menu = pystray.Menu(
             pystray.MenuItem('Show Widget', self.show_window, default=True),
             *(self._mode_menu_item(m, label) for m, label in zip(MODES, ("AGY", "Claude", "Both"))),
+            pystray.MenuItem('Calibrate AGY...', lambda icon, item: self.root.after(0, self.open_calibrate_dialog)),
             pystray.MenuItem('Refresh Now', self.trigger_refresh),
             pystray.MenuItem('Exit', self.exit_app)
         )
         self.icon = pystray.Icon("AGYMonitor", self.create_tray_icon(), "AGY Fuel Gauge", menu)
         threading.Thread(target=self.icon.run, daemon=True).start()
+
+    def open_calibrate_dialog(self):
+        if self._cal_win is not None and self._cal_win.winfo_exists():
+            self._cal_win.lift()
+            self._cal_win.focus_force()
+            return
+
+        win = tk.Toplevel(self.root)
+        self._cal_win = win
+        win.title("Calibrate AGY Quota")
+        win.configure(bg="#0B0F19")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+
+        def _prefill(gauge):
+            if not getattr(gauge, "_has_value", False):
+                return "", ""
+            pct_s = gauge.itemcget(gauge.pct_text, "text").replace("%", "").strip()
+            rst_s = gauge.itemcget(gauge.time_text, "text").strip()
+            if rst_s in ("--", "--h"):
+                rst_s = ""
+            return pct_s, rst_s
+
+        p5, r5 = _prefill(self.agy_panel.gauge_5h)
+        pw, rw = _prefill(self.agy_panel.gauge_wk)
+
+        pad = {"padx": S(10), "pady": S(4)}
+        entry_kw = {"font": (DIGITAL_FONT, 9), "bg": "#111827", "fg": TEXT_FG,
+                    "insertbackground": TEXT_FG, "relief": "flat", "width": 12}
+
+        tk.Label(win, text="Calibrate AGY Shared Gemini Pool", font=("Segoe UI", 9, "bold"),
+                 bg="#0B0F19", fg=TEXT_FG).grid(row=0, column=0, columnspan=2, sticky="w", padx=S(10), pady=(S(10), S(4)))
+
+        tk.Label(win, text="5H Remaining (%)", font=("Segoe UI", 8), bg="#0B0F19", fg=TEXT_MUTED).grid(row=1, column=0, sticky="w", **pad)
+        e_5h_pct = tk.Entry(win, **entry_kw)
+        e_5h_pct.insert(0, p5)
+        e_5h_pct.grid(row=1, column=1, sticky="e", **pad)
+
+        tk.Label(win, text="5H Reset In (e.g. 3h 20m, 45m)", font=("Segoe UI", 8), bg="#0B0F19", fg=TEXT_MUTED).grid(row=2, column=0, sticky="w", **pad)
+        e_5h_rst = tk.Entry(win, **entry_kw)
+        e_5h_rst.insert(0, r5)
+        e_5h_rst.grid(row=2, column=1, sticky="e", **pad)
+
+        tk.Label(win, text="WK Remaining (%)", font=("Segoe UI", 8), bg="#0B0F19", fg=TEXT_MUTED).grid(row=3, column=0, sticky="w", **pad)
+        e_wk_pct = tk.Entry(win, **entry_kw)
+        e_wk_pct.insert(0, pw)
+        e_wk_pct.grid(row=3, column=1, sticky="e", **pad)
+
+        tk.Label(win, text="WK Reset In (e.g. 5d 12h, 18h)", font=("Segoe UI", 8), bg="#0B0F19", fg=TEXT_MUTED).grid(row=4, column=0, sticky="w", **pad)
+        e_wk_rst = tk.Entry(win, **entry_kw)
+        e_wk_rst.insert(0, rw)
+        e_wk_rst.grid(row=4, column=1, sticky="e", **pad)
+
+        err_lbl = tk.Label(win, text="", font=("Segoe UI", 8), bg="#0B0F19", fg=COLOR_EXT_DANGER, wraplength=S(260), justify="left")
+        err_lbl.grid(row=5, column=0, columnspan=2, sticky="w", padx=S(10), pady=(S(2), S(4)))
+
+        btn_frame = tk.Frame(win, bg="#0B0F19")
+        btn_frame.grid(row=6, column=0, columnspan=2, sticky="e", padx=S(10), pady=(S(4), S(10)))
+
+        def on_save():
+            from providers import agy as agy_provider
+            try:
+                payload = agy_provider.build_calibration_payload(
+                    e_5h_pct.get(), e_5h_rst.get(), e_wk_pct.get(), e_wk_rst.get(), datetime.now()
+                )
+                agy_provider.save_calibration(payload)
+            except (ValueError, OSError) as exc:
+                err_lbl.config(text=str(exc))
+                return
+            self._cal_win = None
+            win.destroy()
+            self.trigger_refresh()
+
+        def on_reset():
+            from providers import agy as agy_provider
+            try:
+                agy_provider.clear_calibration()
+            except OSError as exc:
+                err_lbl.config(text=str(exc))
+                return
+            self._cal_win = None
+            win.destroy()
+            self.trigger_refresh()
+
+        def on_cancel():
+            self._cal_win = None
+            win.destroy()
+
+        tk.Button(btn_frame, text="Cancel", command=on_cancel, bg="#1E293B", fg=TEXT_MUTED,
+                  relief="flat", font=("Segoe UI", 8), padx=S(8), cursor="hand2").pack(side=tk.RIGHT, padx=(S(4), 0))
+        tk.Button(btn_frame, text="Reset Auto", command=on_reset, bg="#334155", fg=TEXT_FG,
+                  relief="flat", font=("Segoe UI", 8), padx=S(8), cursor="hand2").pack(side=tk.RIGHT, padx=(S(4), 0))
+        tk.Button(btn_frame, text="Save", command=on_save, bg=COLOR_GEM_SAFE, fg="#000000",
+                  relief="flat", font=("Segoe UI", 8, "bold"), padx=S(10), cursor="hand2").pack(side=tk.RIGHT)
+        win.protocol("WM_DELETE_WINDOW", on_cancel)
+        e_5h_pct.focus_set()
 
     def _mode_menu_item(self, mode, label):
         # pystray calls back on its own thread: hop to the Tk thread before touching widgets.

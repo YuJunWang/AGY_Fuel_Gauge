@@ -65,55 +65,133 @@ class TestAgyTranscriptScanner(unittest.TestCase):
     def _iso_utc(self, local_dt):
         return local_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def test_separates_hydrogen_and_argon_and_calculates_reset_countdowns(self):
-        """
-        Verify intent: PLANNER_RESPONSE steps are routed to HYD vs ARG by model name,
-        remaining fuel % is deducted from calibrated Pro budgets, and reset ISO timestamps are populated.
-        """
+    def test_shared_gemini_pool_weights_models_and_excludes_external(self):
+        """Models route into base vs heavy Gemini tiers with token weights; external models do not consume Gemini quota."""
         with tempfile.TemporaryDirectory() as tmp:
-            t_hyd_5h = NOW - timedelta(hours=1)
-            t_arg_wk = NOW - timedelta(minutes=30)
-            t_hyd_wk = NOW - timedelta(days=2)
-            _write_transcript(tmp, "conv-1", [
+            t_flash = NOW - timedelta(hours=2)
+            t_hyd = NOW - timedelta(hours=1, minutes=30)
+            t_carb = NOW - timedelta(hours=1)
+            t_xh = NOW - timedelta(minutes=30)
+            t_ext = NOW - timedelta(minutes=15)
+            _write_transcript(tmp, "conv-pool", [
                 {"step_index": 1, "type": "PLANNER_RESPONSE",
-                 "created_at": self._iso_utc(t_hyd_wk),
-                 "model": "gemini-4-hydrogen-xhigh",
-                 "input_tokens": 20_000_000, "output_tokens": 5_000_000, "cache_read_tokens": 6_360_000},
+                 "created_at": self._iso_utc(t_flash), "model": "gemini-flash-worker-agy",
+                 "input_tokens": 500_000, "output_tokens": 250_000, "cache_read_tokens": 0},
                 {"step_index": 2, "type": "PLANNER_RESPONSE",
-                 "created_at": self._iso_utc(t_hyd_5h),
-                 "model": "gemini-4-hydrogen-high",
-                 "input_tokens": 2_000_000, "output_tokens": 400_000, "cache_read_tokens": 23_000_000},
+                 "created_at": self._iso_utc(t_hyd), "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 1_000_000, "output_tokens": 250_000, "cache_read_tokens": 2_500_000},
                 {"step_index": 3, "type": "PLANNER_RESPONSE",
-                 "created_at": self._iso_utc(t_arg_wk),
-                 "model": "gemini-4-argon-medium",
-                 "input_tokens": 500_000, "output_tokens": 540_000, "cache_read_tokens": 9_000_000},
-                {"step_index": 4, "type": "USER_INPUT",
-                 "created_at": self._iso_utc(NOW - timedelta(minutes=20)),
+                 "created_at": self._iso_utc(t_carb), "model": "gemini-4-carbon-medium",
+                 "input_tokens": 500_000, "output_tokens": 250_000, "cache_read_tokens": 0},
+                {"step_index": 4, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(t_xh), "model": "gemini-4-hydrogen-xhigh",
+                 "input_tokens": 500_000, "output_tokens": 250_000, "cache_read_tokens": 0},
+                {"step_index": 5, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(t_ext), "model": "claude-sonnet-4-5",
+                 "input_tokens": 10_000_000, "output_tokens": 5_000_000, "cache_read_tokens": 10_000_000},
+                {"step_index": 6, "type": "USER_INPUT",
+                 "created_at": self._iso_utc(NOW - timedelta(minutes=5)),
                  "input_tokens": 9_999_999},
             ], mtime=NOW)
 
             sc = agy.AgyTokenScanner(tmp)
             events = sc.scan(NOW)
-            snap = agy.build_transcript_snapshot(events, NOW, wk_anchor=t_hyd_wk)
+            snap = agy.build_transcript_snapshot(events, NOW)
 
             self.assertEqual(snap["status"], "ok")
             bars = snap["bars"]
+            self.assertEqual(set(bars), {"gem_5h", "gem_wk"})
+            self.assertEqual(bars["gem_5h"]["label"], "5H")
+            self.assertAlmostEqual(bars["gem_5h"]["pct"], 61.2)
+            self.assertEqual(bars["gem_5h"]["reset"], self._iso_utc(t_flash + timedelta(hours=5)))
 
-            # HYD 5H: 25.4M / 127M used = 20% used -> 80.0% remaining, resets at t_hyd_5h + 5h
-            self.assertEqual(bars["gem_5h"]["label"], "HYD")
-            self.assertAlmostEqual(bars["gem_5h"]["pct"], 80.0)
-            self.assertEqual(bars["gem_5h"]["reset"], self._iso_utc(t_hyd_5h + timedelta(hours=5)))
+            self.assertEqual(bars["gem_wk"]["label"], "WK")
+            self.assertAlmostEqual(bars["gem_wk"]["pct"], 87.4)
+            self.assertEqual(bars["gem_wk"]["reset"], self._iso_utc(t_flash + timedelta(days=7)))
 
-            # HYD WK: (31.36M + 25.4M) = 56.76M / 364M used = 15.6% used -> 84.4% remaining, resets at t_hyd_wk + 7d
-            self.assertEqual(bars["gem_wk"]["label"], "HYD")
-            self.assertAlmostEqual(bars["gem_wk"]["pct"], 84.4)
-            self.assertEqual(bars["gem_wk"]["reset"], self._iso_utc(t_hyd_wk + timedelta(days=7)))
+            extra = snap["extra"]
+            self.assertEqual(len(extra["base_events"]), 2)
+            self.assertEqual(len(extra["heavy_events"]), 2)
+            self.assertAlmostEqual(sum(v for _, v in extra["base_events"]), 2_100_000.0)
+            self.assertAlmostEqual(sum(v for _, v in extra["heavy_events"]), 6_200_000.0)
+            self.assertEqual(extra["today_tokens"], 18_500_000)
 
-            # ARG (5H & WK views show Argon weekly bucket): 10.04M / 50.2M = 20% used -> 80.0% remaining
-            for key in ("ext_5h", "ext_wk"):
-                self.assertEqual(bars[key]["label"], "ARG")
-                self.assertAlmostEqual(bars[key]["pct"], 80.0)
-                self.assertEqual(bars[key]["reset"], self._iso_utc(t_arg_wk + timedelta(days=7)))
+    def test_overnight_idle_gap_preserves_weekly_quota_and_starts_fresh_5h_window(self):
+        """Sleeping >12h must keep accumulating into WK while starting a fresh 5H tumbling window on the first morning turn."""
+        with tempfile.TemporaryDirectory() as tmp:
+            day1_turn = NOW - timedelta(days=2, hours=5)   # Day 1 morning
+            day3_turn = NOW - timedelta(hours=1)           # Today after >12h overnight sleep
+            _write_transcript(tmp, "conv-sleep", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(day1_turn), "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 6_610_000, "output_tokens": 0, "cache_read_tokens": 0},
+                {"step_index": 2, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(day3_turn), "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 2_140_000, "output_tokens": 0, "cache_read_tokens": 0},
+            ], mtime=NOW)
+
+            events = agy.AgyTokenScanner(tmp).scan(NOW)
+            snap = agy.build_transcript_snapshot(events, NOW)
+
+            # 5H uses only day3_turn (2.14M / 21.4M = 10% used -> 90.0%)
+            self.assertAlmostEqual(snap["bars"]["gem_5h"]["pct"], 90.0)
+            self.assertEqual(snap["bars"]["gem_5h"]["reset"], self._iso_utc(day3_turn + timedelta(hours=5)))
+
+            # WK accumulates BOTH day1 + day3 (8.75M / 66.1M = 13.24% used -> 86.8%) and anchors on day1_turn
+            self.assertAlmostEqual(snap["bars"]["gem_wk"]["pct"], 86.8)
+            self.assertEqual(snap["bars"]["gem_wk"]["reset"], self._iso_utc(day1_turn + timedelta(days=7)))
+
+    def test_weekly_window_rolls_over_on_first_turn_after_7_days(self):
+        """Scanning beyond 7 days detects an old 7-day cycle expiry and starts the new weekly bucket on the next prompt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            old_wk_start = NOW - timedelta(days=10)
+            new_wk_start = NOW - timedelta(days=1)
+            _write_transcript(tmp, "conv-rollover", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(old_wk_start), "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 40_000_000, "output_tokens": 0, "cache_read_tokens": 0},
+                {"step_index": 2, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(new_wk_start), "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 6_610_000, "output_tokens": 0, "cache_read_tokens": 0},
+            ], mtime=NOW)
+
+            events = agy.AgyTokenScanner(tmp).scan(NOW)
+            snap = agy.build_transcript_snapshot(events, NOW)
+
+            # Old 40M fell in [NOW-10d, NOW-3d); new cycle started at NOW-1d -> 6.61M / 66.1M = 10% used -> 90.0%
+            self.assertAlmostEqual(snap["bars"]["gem_wk"]["pct"], 90.0)
+            self.assertEqual(snap["bars"]["gem_wk"]["reset"], self._iso_utc(new_wk_start + timedelta(days=7)))
+
+    def test_calibration_anchor_locks_official_pct_and_handles_expiry(self):
+        """Active calibration locks reset time and deducts incremental usage; expired calibration rolls cleanly."""
+        cal_time = NOW - timedelta(minutes=30)
+        cal = agy.build_calibration_payload("70", "2h 30m", "85", "4d 6h", cal_time)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t_before = cal_time - timedelta(minutes=10)
+            t_after = cal_time + timedelta(minutes=10)
+            _write_transcript(tmp, "conv-cal", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(t_before), "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 15_000_000, "output_tokens": 0, "cache_read_tokens": 0},
+                {"step_index": 2, "type": "PLANNER_RESPONSE",
+                 "created_at": self._iso_utc(t_after), "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 2_140_000, "output_tokens": 0, "cache_read_tokens": 0},
+            ], mtime=NOW)
+            events = agy.AgyTokenScanner(tmp).scan(NOW)
+            snap = agy.build_transcript_snapshot(events, NOW, calibration=cal)
+
+            # Only post-calibration 2.14M is deducted: 70 - (2.14/21.4)*100 = 60.0%; WK = 85 - (2.14/66.1)*100 = 81.8%
+            self.assertAlmostEqual(snap["bars"]["gem_5h"]["pct"], 60.0)
+            self.assertEqual(snap["bars"]["gem_5h"]["reset"], cal["5h"]["reset_utc"])
+            self.assertAlmostEqual(snap["bars"]["gem_wk"]["pct"], 81.8)
+            self.assertEqual(snap["bars"]["gem_wk"]["reset"], cal["wk"]["reset_utc"])
+
+            # After the calibrated 5H window expires, natural tumbling window resumes from reset time
+            later = NOW + timedelta(hours=3)
+            snap_later = agy.build_transcript_snapshot(events, later, calibration=cal)
+            self.assertAlmostEqual(snap_later["bars"]["gem_5h"]["pct"], 100.0)
+            self.assertEqual(snap_later["bars"]["gem_5h"]["reset"], "")
 
     def test_in_place_rewrite_picks_up_finalized_tokens(self):
         """When Antigravity rewrites a streaming step (0 tokens -> finalized tokens), scanner must pick it up."""
@@ -137,7 +215,9 @@ class TestAgyTranscriptScanner(unittest.TestCase):
             ], mtime=NOW)
             events = sc.scan(NOW)
             self.assertEqual(len(events), 1)
-            self.assertEqual(events[0][2], 254_000)
+            # 1.0 * (3000 + 2.0*1000 + 0.08*250000) = 25000.0 effective, 4000 active
+            self.assertAlmostEqual(events[0][2], 25_000.0)
+            self.assertEqual(events[0][3], 4_000)
 
 
 if __name__ == "__main__":

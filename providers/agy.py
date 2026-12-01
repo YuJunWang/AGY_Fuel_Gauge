@@ -267,19 +267,41 @@ def parse_quota(data):
             "extra": {"argon_available": argon_available}}
 
 
-# ── Local Transcript Scanner (Calibrated to Pro Quota & Reset Cycles) ─────
-HYD_5H_BUDGET = 127_000_000
-HYD_WK_BUDGET = 364_000_000
-ARG_WK_BUDGET = 50_200_000
-ARG_5H_BUDGET = ARG_WK_BUDGET  # Argon only has a weekly quota bucket in Pro plans
+# ── Local Transcript Scanner (Shared Gemini Pool, Weighted & Calibrated) ─
+GEM_5H_BUDGET = 21_400_000
+GEM_WK_BUDGET = 66_100_000
+SCAN_DAYS = 90
+
+WEIGHT_INPUT = 1.0
+WEIGHT_OUTPUT = 2.0
+WEIGHT_CACHE_READ = 0.08
+
+CALIBRATION_FILE = Path(__file__).resolve().parent.parent / "agy_calibration.json"
+
+_EXTERNAL_MARKERS = ("claude", "sonnet", "opus", "haiku", "gpt-", "gpt4", "o1-", "o3-", "o4-")
+_HEAVY_MARKERS = ("carbon", "neon", "argon", "orchestrator")
 
 
 def agy_brain_dir():
     return Path(os.environ.get("AGY_BRAIN_DIR") or (Path.home() / ".gemini" / "antigravity" / "brain"))
 
 
+def classify_agy_model(model_name):
+    """Classify an AGY transcript model into (tier, quota_multiplier)."""
+    m = (model_name or "").strip().lower()
+    if any(tok in m for tok in _EXTERNAL_MARKERS):
+        return "ext", 0.0
+    if "flash" in m:
+        return "base", 0.4
+    if any(tok in m for tok in _HEAVY_MARKERS):
+        return "heavy", 5.0
+    if "xhigh" in m:
+        return "heavy", 1.2
+    return "base", 1.0
+
+
 def _parse_transcript_event(line, file_key):
-    """One transcript.jsonl line -> (dedup_key, local naive dt, family, total_tokens) or None."""
+    """One transcript.jsonl line -> (dedup_key, local naive dt, tier, eff_tokens, active_tokens) or None."""
     try:
         rec = json.loads(line)
         if rec.get("type") != "PLANNER_RESPONSE":
@@ -288,19 +310,19 @@ def _parse_transcript_event(line, file_key):
         ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
         if ts.tzinfo is not None:
             ts = ts.astimezone().replace(tzinfo=None)
-        model = (rec.get("model") or "").lower()
-        family = "arg" if "argon" in model else "hyd"
         inp = int(rec.get("input_tokens") or 0)
         out = int(rec.get("output_tokens") or 0)
         cache = int(rec.get("cache_read_tokens") or 0)
-        total = inp + out + cache
-        if total <= 0:
+        if inp + out + cache <= 0:
             return None
+        tier, mult = classify_agy_model(rec.get("model"))
+        eff_tokens = mult * (WEIGHT_INPUT * inp + WEIGHT_OUTPUT * out + WEIGHT_CACHE_READ * cache)
+        active_tokens = inp + out
         step_idx = rec.get("step_index")
         key = (file_key, step_idx, ts_str)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
-    return key, ts, family, total
+    return key, ts, tier, eff_tokens, active_tokens
 
 
 class AgyTokenScanner:
@@ -309,11 +331,11 @@ class AgyTokenScanner:
 
     def __init__(self, brain_dir):
         self.brain_dir = Path(brain_dir)
-        self._file_cache = {}  # path -> ((mtime_ns, size), [(ts, family, total_tokens), ...])
+        self._file_cache = {}  # path -> ((mtime_ns, size), [(ts, tier, eff_tokens, active_tokens), ...])
         self.events = []
 
     def scan(self, now):
-        start = now - timedelta(days=7)
+        start = now - timedelta(days=SCAN_DAYS)
         try:
             paths = list(self.brain_dir.glob("*/.system_generated/logs/transcript.jsonl"))
         except OSError:
@@ -340,11 +362,11 @@ class AgyTokenScanner:
                         ev = _parse_transcript_event(raw.decode("utf-8", errors="replace"), file_key)
                         if ev is None:
                             continue
-                        key, ts, family, total_tok = ev
+                        key, ts, tier, eff_tok, active_tok = ev
                         if key in seen_in_file:
                             continue
                         seen_in_file.add(key)
-                        file_events.append((ts, family, total_tok))
+                        file_events.append((ts, tier, eff_tok, active_tok))
                     self._file_cache[path] = (sig, file_events)
                 for e in file_events:
                     if e[0] >= start:
@@ -359,110 +381,146 @@ class AgyTokenScanner:
         return list(self.events)
 
 
+def agy_today_total(events, now):
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return sum(active for ts, _tier, _eff, active in events if midnight <= ts <= now)
+
+
 def _remaining_pct(used, budget):
     return round(max(0.0, min(100.0, 100.0 - (used / budget) * 100.0)), 1)
 
 
-def _detect_wk_anchor_from_history(now):
-    """Detect the latest weekly cycle start from usage_history.json (100% -> <100% transition after idle)."""
+def _tumbling_cycle(weighted_events, now, window):
+    """Trigger-on-first-use tumbling window: returns (used_in_active_window, reset_utc_iso)."""
+    cycle_start = None
+    cycle_end = None
+    for ts, _eff in weighted_events:
+        if cycle_end is None or ts >= cycle_end:
+            cycle_start = ts
+            cycle_end = ts + window
+    if cycle_end is None or cycle_end <= now:
+        return 0.0, ""
+    used = sum(eff for ts, eff in weighted_events if cycle_start <= ts <= now)
+    if used <= 0:
+        return 0.0, ""
+    return used, cycle_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_calibration(path=None):
+    target = Path(path) if path is not None else CALIBRATION_FILE
     try:
-        import history_logger
-        hist = history_logger._load_history()
-        cut = now - timedelta(days=7)
-        prev_full_ts = None
-        for r in hist:
-            g = r.get("gemini_5h")
-            if g is None:
-                continue
-            ts = datetime.fromisoformat(r["timestamp"])
-            if ts < cut:
-                continue
-            if g >= 99.9:
-                prev_full_ts = ts
-            elif prev_full_ts is not None:
-                return prev_full_ts
-    except Exception:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_calibration(data, path=None):
+    target = Path(path) if path is not None else CALIBRATION_FILE
+    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def clear_calibration(path=None):
+    target = Path(path) if path is not None else CALIBRATION_FILE
+    try:
+        target.unlink()
+    except FileNotFoundError:
         pass
-    return None
 
 
-def _hyd_cycles(events, now, wk_anchor=None):
-    """Compute (used_5h, reset_5h_iso, used_wk, reset_wk_iso) for Hydrogen/Gemini."""
-    hyd_ev = sorted((ts, tok) for ts, fam, tok in events if fam == "hyd" and tok > 0 and ts <= now)
-    if not hyd_ev:
-        return 0, "", 0, ""
+def build_calibration_payload(pct_5h_s, rst_5h_s, pct_wk_s, rst_wk_s, now):
+    """Validate dialog inputs and build a calibration anchor payload."""
+    from display_logic import parse_duration_input
 
-    # Weekly cycle start: use history anchor or latest >12h idle gap
-    wk_start = hyd_ev[0][0]
-    for i in range(1, len(hyd_ev)):
-        if (hyd_ev[i][0] - hyd_ev[i - 1][0]) > timedelta(hours=12):
-            wk_start = hyd_ev[i][0]
-
-    reset_wk_base = wk_anchor if (wk_anchor is not None and wk_anchor <= wk_start) else wk_start
-    while reset_wk_base + timedelta(days=7) <= now:
-        reset_wk_base += timedelta(days=7)
-    wk_end = reset_wk_base + timedelta(days=7)
-    used_wk = sum(tok for ts, tok in hyd_ev if ts >= reset_wk_base)
-    reset_wk_iso = wk_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    # 5H cycle: steps in 5-hour intervals from the active session's first turn (wk_start)
-    c5_start = wk_start
-    while c5_start + timedelta(hours=5) <= now:
-        c5_start += timedelta(hours=5)
-    c5_end = c5_start + timedelta(hours=5)
-    used_5h = sum(tok for ts, tok in hyd_ev if c5_start <= ts <= now)
-    reset_5h_iso = "" if used_5h == 0 else c5_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    return used_5h, reset_5h_iso, used_wk, reset_wk_iso
-
-
-def _arg_cycle(events, now):
-    """Compute (used_wk, reset_wk_iso) for Argon (weekly bucket in Pro plans)."""
-    arg_ev = sorted((ts, tok) for ts, fam, tok in events if fam == "arg" and tok > 0 and ts <= now)
-    if not arg_ev:
-        return 0, ""
-    cycle_start = arg_ev[0][0]
-    while cycle_start + timedelta(days=7) <= now:
-        cycle_start += timedelta(days=7)
-    cycle_end = cycle_start + timedelta(days=7)
-    used = sum(tok for ts, tok in arg_ev if cycle_start <= ts <= now)
-    reset_iso = "" if used == 0 else cycle_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return used, reset_iso
+    payload = {}
+    now_utc = now.astimezone(timezone.utc)
+    for key, label, pct_s, rst_s in (
+        ("5h", "5H", pct_5h_s, rst_5h_s),
+        ("wk", "WK", pct_wk_s, rst_wk_s),
+    ):
+        p_raw = (pct_s or "").strip()
+        r_raw = (rst_s or "").strip()
+        if not p_raw and not r_raw:
+            continue
+        try:
+            pct = float(p_raw.replace("%", "").strip())
+        except ValueError as exc:
+            raise ValueError(f"{label} % must be between 0 and 100") from exc
+        if not (0.0 <= pct <= 100.0):
+            raise ValueError(f"{label} % must be between 0 and 100")
+        if pct >= 99.9 and r_raw.lower() in ("", "full", "--"):
+            delta = timedelta(0)
+        else:
+            delta = parse_duration_input(r_raw)
+            if delta is None:
+                raise ValueError(f"{label} reset invalid (use e.g. 3h 20m or 5d 12h)")
+        payload[key] = {
+            "calibrated_at": now.isoformat(),
+            "pct": round(pct, 1),
+            "reset_utc": (now_utc + delta).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    if not payload:
+        raise ValueError("Enter at least one bucket (5H or WK)")
+    return payload
 
 
-def build_transcript_snapshot(events, now, wk_anchor=None):
-    """Build Dual-Engine snapshot (HYD vs ARG with calibrated percentages & countdowns)."""
+def _resolve_bucket(weighted_events, now, window, budget, cal_entry):
+    """Compute (pct, reset_utc_iso) honoring an active calibration anchor until its reset expires."""
+    now_utc = now.astimezone(timezone.utc)
+    if isinstance(cal_entry, dict):
+        try:
+            cal_at = datetime.fromisoformat(cal_entry["calibrated_at"])
+            if cal_at.tzinfo is not None:
+                cal_at = cal_at.astimezone().replace(tzinfo=None)
+            cal_pct = float(cal_entry["pct"])
+            reset_raw = cal_entry["reset_utc"]
+            reset_dt_utc = datetime.fromisoformat(reset_raw[:-1] + "+00:00" if reset_raw.endswith("Z") else reset_raw)
+            if reset_dt_utc.tzinfo is None:
+                reset_dt_utc = reset_dt_utc.replace(tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            cal_entry = None
+        else:
+            if reset_dt_utc > now_utc:
+                delta_eff = sum(eff for ts, eff in weighted_events if cal_at < ts <= now)
+                pct = round(max(0.0, min(100.0, cal_pct - (delta_eff / budget) * 100.0)), 1)
+                reset_iso = "" if pct >= 99.9 else reset_dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                return pct, reset_iso
+            reset_local = reset_dt_utc.astimezone().replace(tzinfo=None)
+            weighted_events = [(ts, eff) for ts, eff in weighted_events if ts >= reset_local]
+
+    used, reset_iso = _tumbling_cycle(weighted_events, now, window)
+    pct = _remaining_pct(used, budget)
+    if pct >= 99.9:
+        reset_iso = ""
+    return pct, reset_iso
+
+
+def build_transcript_snapshot(events, now, calibration=None):
+    """Build shared Gemini Pool snapshot (5H vs WK vertical bars, base vs heavy burn chart)."""
+    weighted = sorted((ts, eff) for ts, tier, eff, _ in events if tier != "ext" and eff > 0 and ts <= now)
+    cal = calibration if isinstance(calibration, dict) else {}
+
+    pct_5h, rst_5h = _resolve_bucket(weighted, now, timedelta(hours=5), GEM_5H_BUDGET, cal.get("5h"))
+    pct_wk, rst_wk = _resolve_bucket(weighted, now, timedelta(days=7), GEM_WK_BUDGET, cal.get("wk"))
+
     cut_5h = now - timedelta(hours=5)
-
-    hyd_5h, hyd_5h_reset, hyd_wk, hyd_wk_reset = _hyd_cycles(events, now, wk_anchor=wk_anchor)
-    arg_wk, arg_wk_reset = _arg_cycle(events, now)
-
-    hyd_5h_pct = _remaining_pct(hyd_5h, HYD_5H_BUDGET)
-    hyd_wk_pct = _remaining_pct(hyd_wk, HYD_WK_BUDGET)
-    arg_wk_pct = _remaining_pct(arg_wk, ARG_WK_BUDGET)
-
-    # Argon only has a weekly quota bucket in Pro plans, so both 5H and WK views show its active quota & countdown
-    bars = {
-        "gem_5h": {"label": "HYD", "pct": hyd_5h_pct, "reset": hyd_5h_reset},
-        "ext_5h": {"label": "ARG", "pct": arg_wk_pct, "reset": arg_wk_reset},
-        "gem_wk": {"label": "HYD", "pct": hyd_wk_pct, "reset": hyd_wk_reset},
-        "ext_wk": {"label": "ARG", "pct": arg_wk_pct, "reset": arg_wk_reset},
-    }
-    history = {
-        "gemini_5h": hyd_5h_pct,
-        "external_5h": arg_wk_pct,
-    }
-    hyd_events = [(ts, tok) for ts, fam, tok in events if ts >= cut_5h and fam == "hyd"]
-    arg_events = [(ts, tok) for ts, fam, tok in events if ts >= cut_5h and fam == "arg"]
+    base_events = [(ts, eff) for ts, tier, eff, _ in events if cut_5h <= ts <= now and tier == "base" and eff > 0]
+    heavy_events = [(ts, eff) for ts, tier, eff, _ in events if cut_5h <= ts <= now and tier == "heavy" and eff > 0]
 
     return {
         "status": "ok",
-        "bars": bars,
-        "history": history,
+        "bars": {
+            "gem_5h": {"label": "5H", "pct": pct_5h, "reset": rst_5h},
+            "gem_wk": {"label": "WK", "pct": pct_wk, "reset": rst_wk},
+        },
+        "history": {
+            "gemini_5h": pct_5h,
+            "gemini_wk": pct_wk,
+        },
         "extra": {
-            "argon_available": True,
-            "hyd_events": hyd_events,
-            "arg_events": arg_events,
+            "today_tokens": agy_today_total(events, now),
+            "base_events": base_events,
+            "heavy_events": heavy_events,
         },
     }
 
@@ -471,15 +529,15 @@ scanner = AgyTokenScanner(agy_brain_dir())
 
 
 def fetch():
-    data = fetcher.get_quota()
-    if data and "response" in data:
-        return parse_quota(data)
+    if os.environ.get("AGY_ENABLE_LEGACY_GRPC") == "1":
+        data = fetcher.get_quota()
+        if data and "response" in data:
+            return parse_quota(data)
     now = datetime.now()
     try:
         if scanner.brain_dir.exists():
             events = scanner.scan(now)
-            wk_anchor = _detect_wk_anchor_from_history(now)
-            return build_transcript_snapshot(events, now, wk_anchor=wk_anchor)
+            return build_transcript_snapshot(events, now, calibration=load_calibration())
     except Exception as e:
         print(f"[agy] transcript scan failed: {type(e).__name__}: {e}")
     return parse_quota(None)

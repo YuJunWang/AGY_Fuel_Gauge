@@ -1,7 +1,7 @@
 import threading
 import tkinter as tk
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -93,6 +93,51 @@ class GaugeTkTests(unittest.TestCase):
         self.assertNotEqual(g.coords(g.time_text)[0], g.width / 2)
         g.set_stale(True)
         self.assertEqual(g.coords(g.time_text), [g.width / 2, float(widget.S(9))])
+
+
+class AgyPanelTkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.root = tk.Tk()
+        except tk.TclError as e:
+            raise unittest.SkipTest(f"no Tk display: {e}")
+        cls.root.withdraw()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.root.destroy()
+
+    def test_agy_panel_shows_5h_wk_symmetrically_and_renders_tier_chart(self):
+        panel = widget.AgyPanel(self.root, width=110, height=536)
+        panel.pack()
+        self.root.update_idletasks()
+
+        self.assertEqual(panel.gauge_5h.itemcget(panel.gauge_5h.title_text, "text"), "5H")
+        self.assertEqual(panel.gauge_wk.itemcget(panel.gauge_wk.title_text, "text"), "WK")
+
+        now = datetime.now()
+        reset_iso = (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        snap = {
+            "status": "ok",
+            "bars": {
+                "gem_5h": {"label": "5H", "pct": 75.0, "reset": reset_iso},
+                "gem_wk": {"label": "WK", "pct": 90.0, "reset": reset_iso},
+            },
+            "history": {"gemini_5h": 75.0, "gemini_wk": 90.0},
+            "extra": {
+                "today_tokens": 1_250_000,
+                "base_events": [(now, 280_000.0)],
+                "heavy_events": [(now, 560_000.0)],
+            },
+        }
+        panel.apply(snap, [], now)
+        self.assertEqual(panel.tokens_lbl.cget("text"), "1.2M tok")
+        self.assertEqual(panel.gauge_5h.itemcget(panel.gauge_5h.pct_text, "text"), "75%")
+        self.assertEqual(panel.gauge_wk.itemcget(panel.gauge_wk.pct_text, "text"), "90%")
+        self.assertEqual(len(panel.chart.buckets), 100)
+        self.assertGreater(panel.chart.buckets[0][0], 0.0)
+        self.assertGreater(panel.chart.buckets[0][1], 0.0)
 
 
 if __name__ == "__main__":

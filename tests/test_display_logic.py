@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from display_logic import (TOKENS_PER_BLOCK, bucket_drops, bucket_tokens,
-                           format_countdown, format_tokens)
+                           format_countdown, format_tokens, parse_duration_input)
 
 FIX = Path(__file__).parent / "fixtures"
 UTC_NOW = datetime(2026, 10, 16, 5, 0, 0, tzinfo=timezone.utc)
@@ -102,6 +102,16 @@ class DisplayLogicTests(unittest.TestCase):
     def test_tokens_per_block_default(self):
         # 防常數被誤改而讓格數換算失準（Task 9 校準前為 20000）
         self.assertEqual(TOKENS_PER_BLOCK, 20000)
+
+    def test_parse_duration_input(self):
+        self.assertEqual(parse_duration_input("5d 12h"), timedelta(days=5, hours=12))
+        self.assertEqual(parse_duration_input("3h 20m"), timedelta(hours=3, minutes=20))
+        self.assertEqual(parse_duration_input("3h20m"), timedelta(hours=3, minutes=20))
+        self.assertEqual(parse_duration_input("45m"), timedelta(minutes=45))
+        self.assertEqual(parse_duration_input("2.5h"), timedelta(hours=2, minutes=30))
+        self.assertEqual(parse_duration_input("3:20"), timedelta(hours=3, minutes=20))
+        for bad in ("", "0m", "-2h", "5", "3h bogus", None):
+            self.assertIsNone(parse_duration_input(bad), repr(bad))
 
 
 if __name__ == "__main__":
