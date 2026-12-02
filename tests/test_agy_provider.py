@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from providers import agy
 from providers.agy import parse_quota
@@ -218,6 +219,86 @@ class TestAgyTranscriptScanner(unittest.TestCase):
             # 1.0 * (3000 + 2.0*1000 + 0.08*250000) = 25000.0 effective, 4000 active
             self.assertAlmostEqual(events[0][2], 25_000.0)
             self.assertEqual(events[0][3], 4_000)
+
+
+class TestSidecarQuotaRpc(unittest.TestCase):
+    def test_parse_quota_unwrapped_and_proto3_exhausted_zero(self):
+        """Unwrapped groups payload and proto3-omitted remainingFraction with future resetTime must yield 0.0%."""
+        now_utc = datetime(2026, 12, 2, 1, 0, 0, tzinfo=timezone.utc)
+        payload = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "gemini-5h", "resetTime": "2026-12-02T04:00:00Z"},
+                        {"bucketId": "gemini-weekly", "remainingFraction": 0.62, "resetTime": "2026-12-05T04:00:00Z"},
+                    ],
+                }
+            ]
+        }
+        snap = parse_quota(payload, now_utc=now_utc)
+        self.assertEqual(snap["status"], "ok")
+        self.assertEqual(snap["bars"]["gem_5h"]["pct"], 0.0)
+        self.assertEqual(snap["bars"]["gem_5h"]["reset"], "2026-12-02T04:00:00Z")
+        self.assertEqual(snap["bars"]["gem_wk"]["pct"], 62.0)
+        self.assertEqual(snap["bars"]["gem_wk"]["reset"], "2026-12-05T04:00:00Z")
+
+    def test_fetch_sidecar_quota_validates_loopback_and_parses_json(self):
+        """Sidecar RPC requires loopback LS address, sends CSRF header, and parses JSON payload."""
+        data, reason = agy.fetch_sidecar_quota(env={})
+        self.assertIsNone(data)
+        self.assertEqual(reason, "no_env")
+
+        data, reason = agy.fetch_sidecar_quota(env={"ANTIGRAVITY_LS_ADDRESS": "https://example.com:8443"})
+        self.assertIsNone(data)
+        self.assertEqual(reason, "non_loopback")
+
+        fake_resp = MagicMock()
+        fake_resp.__enter__.return_value.read.return_value = b'{"groups": []}'
+        with patch("providers.agy.urllib.request.urlopen", return_value=fake_resp) as m_open:
+            data, reason = agy.fetch_sidecar_quota(env={
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:41234",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok-123",
+            })
+        self.assertEqual(reason, "ok")
+        self.assertEqual(data, {"groups": []})
+        req = m_open.call_args.args[0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:41234" + agy.GRPC_PATH)
+        self.assertEqual(req.get_header("X-codeium-csrf-token"), "tok-123")
+
+    def test_fetch_prefers_sidecar_rpc_and_merges_transcript_extras(self):
+        """When Sidecar RPC succeeds, official bars win while transcript scanner still feeds chart extras."""
+        official = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.77, "resetTime": "2026-12-02T05:00:00Z"},
+                        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.58, "resetTime": "2026-12-04T05:00:00Z"},
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            now = datetime.now()
+            _write_transcript(tmp, "conv-rpc", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE",
+                 "created_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "model": "gemini-4-hydrogen-high",
+                 "input_tokens": 10_000, "output_tokens": 2_000, "cache_read_tokens": 0},
+            ], mtime=now)
+            sc = agy.AgyTokenScanner(tmp)
+            with patch.object(agy, "scanner", sc), \
+                 patch.object(agy, "fetch_sidecar_quota", return_value=(official, "ok")), \
+                 patch.object(agy, "_log_source"):
+                snap = agy.fetch()
+
+        self.assertEqual(snap["status"], "ok")
+        self.assertEqual(snap["bars"]["gem_5h"]["pct"], 77.0)
+        self.assertEqual(snap["bars"]["gem_wk"]["pct"], 58.0)
+        self.assertEqual(snap["extra"]["source"], "sidecar_rpc")
+        self.assertEqual(snap["extra"]["today_tokens"], 12_000)
+        self.assertEqual(len(snap["extra"]["base_events"]), 1)
 
 
 if __name__ == "__main__":

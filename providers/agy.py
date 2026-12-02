@@ -13,6 +13,7 @@ import ssl
 import subprocess
 import urllib.request
 import urllib.error
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,6 +24,63 @@ except ImportError:
 
 LOG_DIR = os.path.expanduser(r"~\AppData\Roaming\Antigravity\logs")
 GRPC_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+SIDECAR_RPC_LOG = Path(__file__).resolve().parent.parent / "agy_source.log"
+SIDECAR_RPC_LOG_MAX_BYTES = 50_000
+_last_logged_source = None
+
+
+def _is_loopback_host(hostname):
+    host = str(hostname or "").strip().lower().strip("[]")
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _log_source(msg):
+    """Append one diagnostic line when source/status changes; never logs credentials or raises."""
+    global _last_logged_source
+    if msg == _last_logged_source:
+        return
+    _last_logged_source = msg
+    line = f"{datetime.now().isoformat(timespec='seconds')} {msg}\n"
+    try:
+        mode = "w" if SIDECAR_RPC_LOG.exists() and SIDECAR_RPC_LOG.stat().st_size > SIDECAR_RPC_LOG_MAX_BYTES else "a"
+        with open(SIDECAR_RPC_LOG, mode, encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def fetch_sidecar_quota(env=None, timeout=3):
+    """Query RetrieveUserQuotaSummary using only Antigravity Sidecar's own injected env vars."""
+    env = os.environ if env is None else env
+    raw_addr = (env.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf = (env.get("ANTIGRAVITY_CSRF_TOKEN") or env.get("ANTIGRAVITY_SERVER_CSRF_TOKEN") or "").strip()
+    if not raw_addr:
+        return None, "no_env"
+
+    base_url = raw_addr.rstrip("/") if raw_addr.startswith(("http://", "https://")) else f"http://{raw_addr.rstrip('/')}"
+    try:
+        parsed = urlparse(base_url)
+    except ValueError:
+        return None, "invalid_url"
+    if parsed.scheme not in ("http", "https") or not _is_loopback_host(parsed.hostname):
+        return None, "non_loopback"
+
+    url = f"{base_url}{GRPC_PATH}"
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if csrf:
+        headers["x-codeium-csrf-token"] = csrf
+    req = urllib.request.Request(url, data=b'{"forceRefresh":true}', headers=headers, method="POST")
+    ctx = ssl._create_unverified_context() if parsed.scheme == "https" else None
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(payload, dict):
+                return payload, "ok"
+            return None, "non_dict"
+    except urllib.error.HTTPError as e:
+        return None, f"HTTPError:{e.code}"
+    except Exception as e:
+        return None, type(e).__name__
 
 
 class QuotaFetcher:
@@ -216,11 +274,26 @@ _BARS = (
 )
 
 
-def parse_quota(data):
+def _parse_iso_utc(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        s = raw.strip()
+        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def parse_quota(data, now_utc=None):
     """Convert a raw quota response into a Snapshot (see providers contract)."""
-    if not data or "response" not in data:
+    if not isinstance(data, dict):
+        return {"status": "offline", "bars": {}, "history": {}, "extra": {"argon_available": False}}
+    resp = data["response"] if isinstance(data.get("response"), dict) else data
+    if "groups" not in resp or not isinstance(resp.get("groups"), list):
         return {"status": "offline", "bars": {}, "history": {}, "extra": {"argon_available": False}}
 
+    ref_now = now_utc or datetime.now(timezone.utc)
     groups = {
         "gemini": {"5hr_percent": 0, "weekly_percent": 0, "reset_time_5h": "", "reset_time_weekly": ""},
         "external": {"5hr_percent": 0, "weekly_percent": 0, "reset_time_5h": "", "reset_time_weekly": ""},
@@ -228,7 +301,7 @@ def parse_quota(data):
     }
     argon_available = False
 
-    for group in data["response"].get("groups", []):
+    for group in resp.get("groups", []):
         display_name = group.get("displayName", "")
         is_argon = "argon" in display_name.lower()
         is_gemini = ("gemini" in display_name.lower()) and not is_argon
@@ -243,13 +316,32 @@ def parse_quota(data):
             else:
                 key = "external"
 
-            remaining_pct = round(bucket.get("remainingFraction", 1) * 100, 1)
-            reset = bucket.get("resetTime", "")
+            reset = bucket.get("resetTime", "") or ""
+            reset_dt = _parse_iso_utc(reset)
+            if bucket.get("disabled") is True:
+                rem_frac = 0.0
+            elif bucket.get("remainingFraction") is not None:
+                rem_frac = max(0.0, min(1.0, float(bucket["remainingFraction"])))
+            elif reset_dt is not None and reset_dt > ref_now:
+                rem_frac = 0.0
+            else:
+                rem_frac = 1.0
+            remaining_pct = round(rem_frac * 100, 1)
 
-            if bucket.get("window") == "5h":
+            win = str(bucket.get("window") or "").lower()
+            if win == "5h" or "5h" in bucket_id or "five_hour" in bucket_id or "five-hour" in bucket_id:
+                win_kind = "5h"
+            elif win == "weekly" or "week" in bucket_id or "7d" in bucket_id:
+                win_kind = "weekly"
+            elif reset_dt is not None and reset_dt <= ref_now + timedelta(hours=6):
+                win_kind = "5h"
+            else:
+                win_kind = "weekly"
+
+            if win_kind == "5h":
                 groups[key]["5hr_percent"] = remaining_pct
                 groups[key]["reset_time_5h"] = reset
-            elif bucket.get("window") == "weekly":
+            else:
                 groups[key]["weekly_percent"] = remaining_pct
                 groups[key]["reset_time_weekly"] = reset
 
@@ -495,6 +587,17 @@ def _resolve_bucket(weighted_events, now, window, budget, cal_entry):
     return pct, reset_iso
 
 
+def _transcript_extras(events, now):
+    cut_5h = now - timedelta(hours=5)
+    base_events = [(ts, eff) for ts, tier, eff, _ in events if cut_5h <= ts <= now and tier == "base" and eff > 0]
+    heavy_events = [(ts, eff) for ts, tier, eff, _ in events if cut_5h <= ts <= now and tier == "heavy" and eff > 0]
+    return {
+        "today_tokens": agy_today_total(events, now),
+        "base_events": base_events,
+        "heavy_events": heavy_events,
+    }
+
+
 def build_transcript_snapshot(events, now, calibration=None):
     """Build shared Gemini Pool snapshot (5H vs WK vertical bars, base vs heavy burn chart)."""
     weighted = sorted((ts, eff) for ts, tier, eff, _ in events if tier != "ext" and eff > 0 and ts <= now)
@@ -502,10 +605,6 @@ def build_transcript_snapshot(events, now, calibration=None):
 
     pct_5h, rst_5h = _resolve_bucket(weighted, now, timedelta(hours=5), GEM_5H_BUDGET, cal.get("5h"))
     pct_wk, rst_wk = _resolve_bucket(weighted, now, timedelta(days=7), GEM_WK_BUDGET, cal.get("wk"))
-
-    cut_5h = now - timedelta(hours=5)
-    base_events = [(ts, eff) for ts, tier, eff, _ in events if cut_5h <= ts <= now and tier == "base" and eff > 0]
-    heavy_events = [(ts, eff) for ts, tier, eff, _ in events if cut_5h <= ts <= now and tier == "heavy" and eff > 0]
 
     return {
         "status": "ok",
@@ -517,11 +616,7 @@ def build_transcript_snapshot(events, now, calibration=None):
             "gemini_5h": pct_5h,
             "gemini_wk": pct_wk,
         },
-        "extra": {
-            "today_tokens": agy_today_total(events, now),
-            "base_events": base_events,
-            "heavy_events": heavy_events,
-        },
+        "extra": _transcript_extras(events, now),
     }
 
 
@@ -533,11 +628,32 @@ def fetch():
         data = fetcher.get_quota()
         if data and "response" in data:
             return parse_quota(data)
+
     now = datetime.now()
+    events = []
+    has_brain = False
     try:
-        if scanner.brain_dir.exists():
+        has_brain = scanner.brain_dir.exists()
+        if has_brain:
             events = scanner.scan(now)
-            return build_transcript_snapshot(events, now, calibration=load_calibration())
     except Exception as e:
         print(f"[agy] transcript scan failed: {type(e).__name__}: {e}")
+
+    rpc_data, reason = fetch_sidecar_quota()
+    if rpc_data:
+        parsed = parse_quota(rpc_data)
+        if parsed.get("status") == "ok":
+            parsed["extra"].update(_transcript_extras(events, now))
+            parsed["extra"]["source"] = "sidecar_rpc"
+            _log_source("source=sidecar_rpc ok")
+            return parsed
+
+    has_addr = bool((os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip())
+    has_csrf = bool((os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or os.environ.get("ANTIGRAVITY_SERVER_CSRF_TOKEN") or "").strip())
+    _log_source(f"source=transcript reason={reason} has_addr={has_addr} has_csrf={has_csrf}")
+
+    if has_brain:
+        snap = build_transcript_snapshot(events, now, calibration=load_calibration())
+        snap["extra"]["source"] = "transcript"
+        return snap
     return parse_quota(None)
